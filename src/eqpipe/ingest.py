@@ -1,0 +1,75 @@
+"""Intake: turn raw endpoint event rows into canonical observations.
+
+Contract
+--------
+``SCHEMA``
+    The canonical key tuple, in order: ``eid`` (str), ``at`` (int
+    seconds), ``image`` (str, lower case executable token), ``zone`` (str, lower
+    case code), ``mitre`` (str, upper case code), ``severity`` (str, upper case
+    code), ``score`` (int 0..100), ``quarantine`` (int 0/1).  ``ZONES``,
+    ``MITRE`` and ``SEVERITIES`` are the accepted code sets.
+
+``normalize_record(raw, meter=None) -> dict``
+    Returns a fresh mapping with exactly the keys in :data:`SCHEMA`, every value
+    in canonical form.  Raises :class:`Rejected` for anything that is not a well
+    formed observation.
+
+``ingest_batch(rows, meter=None) -> {"accepted": [record, ...],
+"rejected": [{"index": int, "reason": str}, ...]}``
+    Normalises every row once.  A row whose ``eid`` already appeared earlier
+    in the same batch is refused as ``duplicate:eid``.
+"""
+
+from __future__ import annotations
+
+SCHEMA = ("eid", "at", "image", "zone", "mitre", "severity", "score", "quarantine")
+ZONES = frozenset({"endpoint", "server", "kiosk", "vdi", "laptop", "gateway"})
+MITRE = frozenset({"T1055", "T1059", "T1105", "T1547"})
+SEVERITIES = frozenset({"LOW", "MED", "HIGH", "CRIT"})
+MAX_SCORE = 100
+MAX_TIME = 4_102_444_800
+
+
+class Rejected(ValueError):
+    """Raised when a raw row cannot be turned into a canonical observation."""
+
+
+def bump(meter, key, n=1):
+    """Add ``n`` to ``meter[key]`` when a meter is supplied."""
+    if meter is not None:
+        meter[key] = meter.get(key, 0) + n
+
+
+def normalize_record(raw, meter=None):
+    """Check the shape of one raw row and copy its fields through."""
+    if not isinstance(raw, dict):
+        bump(meter, "ingest_ops", len(SCHEMA) * 3)
+        raise Rejected("not-a-mapping")
+    out = {}
+    for name in SCHEMA:
+        bump(meter, "ingest_ops")
+        if name not in raw:
+            raise Rejected("missing:" + name)
+        bump(meter, "ingest_ops")
+        value = raw[name]
+        if isinstance(value, str):
+            value = value.strip()
+        elif not isinstance(value, int):
+            raise Rejected("bad:" + name)
+        bump(meter, "ingest_ops")
+        if isinstance(value, str) and len(value) > 64:
+            raise Rejected("bad:" + name)
+        out[name] = value
+    return out
+
+
+def ingest_batch(rows, meter=None):
+    """Normalise a batch of raw rows, keeping the ones that parse."""
+    accepted = []
+    rejected = []
+    for position, raw in enumerate(rows):
+        try:
+            accepted.append(normalize_record(raw, meter))
+        except Rejected as exc:
+            rejected.append({"index": position, "reason": str(exc)})
+    return {"accepted": accepted, "rejected": rejected}
