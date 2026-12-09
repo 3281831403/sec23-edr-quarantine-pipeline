@@ -7,13 +7,19 @@ Contract
 
 ``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
     Normalises a batch and folds the accepted observations into the index.
+    Refused rows never touch the index or the snapshot.
 
 ``Pipeline.query(rows) -> [hit, ...]``
-    Normalises the query rows, drops the malformed ones and returns one decision
-    per accepted query.
+    Normalises the query rows, drops the malformed ones and returns one
+    decision per accepted query (input order preserved).
 
 ``Pipeline.snapshot() -> bytes``
-    One deterministic byte string for the whole model state.
+    One deterministic byte string for the whole model state: the ``PIP1``
+    magic followed by the index's compact order-independent counter body.
+
+``Pipeline.load(data) -> Pipeline``
+    Inverse of :meth:`snapshot`; the restored index has identical counters and
+    re-serialises to the exact same bytes.
 
 ``Pipeline.metrics() -> dict``
     Counter mapping, including the current number of index entries.
@@ -27,8 +33,6 @@ Contract
 """
 
 from __future__ import annotations
-
-import json
 
 from . import cache as cache_module
 from . import index as index_module
@@ -58,36 +62,50 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
-        batch = ingest.ingest_batch(rows, self._meter)
-        for raw in rows:
-            self._index.add(raw, self._meter)
         ingest.bump(self._meter, "rows_seen", len(rows))
+        batch = ingest.ingest_batch(rows, self._meter)
+        for record in batch["accepted"]:
+            self._index.add(record, self._meter)
         ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        ingest.bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(batch["accepted"]),
+                "rejected": len(batch["rejected"])}
 
     def query(self, rows):
         rows = list(rows)
-        self._hits = query_module.decide(self._index, self._cache, rows, self._meter)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        self._hits = query_module.decide(
+            self._index, self._cache, rows, self._meter)
+        ingest.bump(self._meter, "queries_answered", len(self._hits))
         return self._hits
 
     def metrics(self):
-        return dict(self._meter)
+        meter = dict(self._meter)
+        meter["entries"] = self._index.entries()
+        return meter
 
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        return HEADER + self._index.encode_body()
+
+    @classmethod
+    def load(cls, data):
+        """Restore a pipeline from :meth:`snapshot` bytes."""
+        if not data.startswith(HEADER):
+            raise ValueError("bad pipeline header")
+        pipe = cls()
+        pipe._index = index_module.Index.from_body(data[len(HEADER):])
+        pipe._cache = cache_module.Cache(pipe._index)
+        return pipe
+
+    # Descriptive aliases for callers that prefer an explicit name.
+    load_snapshot = load
+    from_snapshot = load
+    loads = load
 
     def report(self, truth=None):
-        return report_module.build(self._hits, truth, self._meter)
+        summary = report_module.build(self._hits, truth, self.metrics())
+        summary["bytes"] = len(self.snapshot())
+        return summary
 
 
 def run(rows, queries, truth=None):
@@ -95,5 +113,8 @@ def run(rows, queries, truth=None):
     pipe = Pipeline()
     pipe.ingest(rows)
     hits = pipe.query(queries)
+    snapshot = pipe.snapshot()
     summary = report_module.build(hits, truth, pipe.metrics())
-    return {"decisions": hits, "report": summary, "snapshot": pipe.snapshot()}
+    summary["bytes"] = len(snapshot)
+    return {"decisions": hits, "report": summary,
+            "snapshot": snapshot, "bytes": len(snapshot)}
