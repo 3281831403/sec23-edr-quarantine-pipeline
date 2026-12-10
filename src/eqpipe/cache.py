@@ -29,6 +29,7 @@ Contract
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 
 from .ingest import bump
 
@@ -42,30 +43,44 @@ class Cache:
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
         self._capacity = max(1, int(capacity))
-        self._items = {}
+        self._items = OrderedDict()
+
+    def _fresh(self, key):
+        slot = self._items.get(key)
+        if slot is None or slot["version"] != self._index.version:
+            return None
+        return slot
 
     def lookup(self, family, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
+        key = (family, value)
+        slot = self._fresh(key)
         if slot is None:
             bump(meter, "cache_misses")
             return None
+        self._items.move_to_end(key)
         bump(meter, "cache_hits")
-        return slot["stat"]
+        return dict(slot["stat"])
 
     def store(self, family, value, stat, meter=None):
-        self._items[value] = {"family": family, "stat": stat}
+        key = (family, value)
+        self._items[key] = {"stat": {"n": int(stat["n"]), "f": int(stat["f"])},
+                            "version": self._index.version}
+        self._items.move_to_end(key)
+        while len(self._items) > self._capacity:
+            self._items.popitem(last=False)
 
     def peek(self, family, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._fresh((family, value))
+        return None if slot is None else dict(slot["stat"])
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["family"], value, slot["stat"]["n"], slot["stat"]["f"])
-                for value, slot in self._items.items()]
+        return [(family, value, slot["stat"]["n"], slot["stat"]["f"])
+                for (family, value), slot in sorted(self._items.items())
+                if slot["version"] == self._index.version]
 
     def dump(self, meter=None):
         payload = [list(row) for row in self.entries()]

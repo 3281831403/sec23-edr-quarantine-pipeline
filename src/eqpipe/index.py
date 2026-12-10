@@ -34,13 +34,15 @@ from __future__ import annotations
 
 import json
 
-from .ingest import bump, normalize_record
+from .ingest import Rejected, bump, normalize_record
 
 FAMILIES = ("image", "zone", "mitre", "severity", "band")
 FIELD = {"image": "image", "zone": "zone", "mitre": "mitre", "severity": "severity"}
-BUILD_FAMILIES = ("image", "zone")
 CONF_BANDS = (40, 70, 90)
 HEADER = b"IDX1"
+
+_SHORT = {"image": "i", "zone": "z", "mitre": "m", "severity": "s", "band": "b"}
+_LONG = {"i": "image", "z": "zone", "m": "mitre", "s": "severity", "b": "band"}
 
 
 def band_of(score):
@@ -59,32 +61,37 @@ def key_of(family, record):
 
 
 class Index:
-    """Counters keyed by ``(family, value)`` plus the records they came from."""
+    """Counters keyed by ``(family, value)``."""
 
     def __init__(self):
         self._stats = {}
-        self.records = []
+        self._n = 0
+        self._f = 0
+        self._version = 0
+
+    @property
+    def version(self):
+        """Bump counter for the model state; grows by one per folded record."""
+        return self._version
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
         try:
             row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("quarantine")
-        if not isinstance(label, int) or isinstance(label, bool):
-            label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        except Rejected:
+            return
+        label = row["quarantine"]
+        self._n += 1
+        self._f += label
+        self._version += 1
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, row)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
 
     def examine(self, family, value, meter=None):
         cell = self._stats.get((family, value))
@@ -93,28 +100,38 @@ class Index:
         return {"n": int(cell[0]), "f": int(cell[1])}
 
     def prior(self):
-        return 0.15
+        if self._n == 0:
+            return 0.15
+        rate = self._f / self._n
+        return min(0.6, max(0.02, rate))
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
 
     def dump(self, meter=None):
-        cells = [[family, value, cell[0], cell[1]]
+        cells = [[_SHORT[family], value, cell[0], cell[1]]
                  for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
+        payload = {"cells": cells, "n": self._n, "f": self._f}
         return HEADER + json.dumps(payload, ensure_ascii=False,
                                    separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def load(cls, data):
-        if not data.startswith(HEADER):
+        if data.startswith(HEADER):
+            body = data[len(HEADER):]
+        elif data.startswith(b"PIP1"):
+            body = data[len(b"PIP1"):]
+        else:
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        payload = json.loads(body.decode("utf-8"))
         instance = cls()
-        instance.records = list(payload.get("records", []))
         for family, value, n, f in payload.get("cells", []):
+            family = _LONG.get(family, family)
             instance._stats[(family, value)] = [int(n), int(f)]
+        instance._n = int(payload.get("n", 0))
+        instance._f = int(payload.get("f", 0))
+        instance._version = instance._n
         return instance
